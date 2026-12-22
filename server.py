@@ -122,6 +122,11 @@ def init_db():
       fw         TEXT,
       first_seen INTEGER,
       last_seen  INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS collector_state(
+      key   TEXT PRIMARY KEY,
+      value TEXT,
+      ts    INTEGER
     );""")
     con.commit()
     con.close()
@@ -214,6 +219,38 @@ async def rename(device_id: str, request: Request):
     if not cur.rowcount:
         return JSONResponse({"error": "unknown device"}, status_code=404)
     return {"device_id": device_id, "name": name}
+
+
+@app.get("/api/health")
+def health():
+    """Collector health the dashboard and monitors can poll.
+
+    cloud.ok is false when the last cloud poll was rejected (expired auth_key)
+    or when the collector has never recorded one. The local mDNS path keeps
+    storing samples regardless; this only reports the fallback.
+    """
+    now = int(time.time())
+    con = db()
+    rows = {}
+    try:
+        for r in con.execute("SELECT key, value, ts FROM collector_state"):
+            rows[r["key"]] = (r["value"], r["ts"])
+    except sqlite3.OperationalError:
+        pass                       # table not created yet (first boot)
+    con.close()
+    ok_v, ok_ts = rows.get("cloud_ok", (None, None))
+    err_v, err_ts = rows.get("cloud_error", (None, None))
+    ok_d = json.loads(ok_v) if ok_v else {}
+    err_d = json.loads(err_v) if err_v else {}
+    return {"now": now, "cloud": {
+        "ok": bool(ok_ts) and (not err_ts or ok_ts >= err_ts),
+        "last_ok_ts": ok_ts,
+        "last_ok_age_s": (now - ok_ts) if ok_ts else None,
+        "devices": ok_d.get("devices"),
+        "stored_last": ok_d.get("stored"),
+        "error": err_d.get("error"),
+        "failing_since": err_d.get("since"),
+    }}
 
 
 @app.get("/api/weather")

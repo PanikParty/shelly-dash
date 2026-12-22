@@ -23,7 +23,10 @@ import urllib.request
 from datetime import datetime
 
 sys.path.insert(0, "/root/shelly-temps")   # Duncan's shelly_cloud.py client
-import shelly_cloud
+try:
+    import shelly_cloud
+except ImportError:                        # README: mDNS capture works without it
+    shelly_cloud = None
 
 DB = "/opt/shelly-dash/data/shelly.db"
 SERVICE = "_shelly._tcp"
@@ -89,9 +92,41 @@ def init_db():
       fw         TEXT,
       first_seen INTEGER,
       last_seen  INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS collector_state(
+      key   TEXT PRIMARY KEY,              -- 'cloud_ok' | 'cloud_error'
+      value TEXT,                          -- JSON payload
+      ts    INTEGER                        -- when this state was written
     );""")
     con.commit()
     con.close()
+
+
+def set_state(con, key, value, ts=None):
+    con.execute(
+        "INSERT INTO collector_state(key, value, ts) VALUES(?,?,?)"
+        " ON CONFLICT(key) DO UPDATE SET value=excluded.value, ts=excluded.ts",
+        (key, value, ts or int(time.time())))
+
+
+def cloud_devices(resp):
+    """Device map from a cloud list response; raise when the call was rejected.
+
+    An expired auth_key answers HTTP 200 with {"isok": false, "errors": {...}}
+    and no "data" key. Reading `(resp.get("data") or {})` turned that into
+    "cloud: 0 devices", so the cloud fallback ran dead for 3 days
+    (2026-12-18 07:02 -> 2026-12-21 08:00, 4332 identical log lines) with no
+    error anywhere. Never let a rejection look like an empty account.
+    """
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"cloud: unexpected response {type(resp).__name__}")
+    if resp.get("isok") is False:
+        raise RuntimeError(f"cloud rejected: {resp.get('errors') or resp}")
+    data = resp.get("data")
+    devs = data.get("devices") if isinstance(data, dict) else None
+    if not isinstance(devs, dict):
+        raise RuntimeError(f"cloud response has no device map: {str(resp)[:200]}")
+    return devs
 
 
 def jget(url, timeout=HTTP_TIMEOUT):
@@ -292,17 +327,23 @@ def cloud_loop():
     ancient cache. Battery units push on threshold drift or the 2 h floor —
     Duncan's reconfigure.py cron keeps cloud push enabled — while the mDNS
     watch keeps winning the race for truly live wake-window readings."""
+    sc = shelly_cloud
+    if sc is None:
+        log("cloud: shelly_cloud not importable from /root/shelly-temps; "
+            "cloud fallback disabled (mDNS capture still active)")
+        return
     creds = None
+    failing_since = None
     while True:
+        now = int(time.time())
         try:
             if creds is None:
                 with open(CREDS) as f:
                     c = json.load(f)
-                creds = shelly_cloud.auth_with_key(c["auth_key"], c["server_host"])
+                creds = sc.auth_with_key(c["auth_key"], c["server_host"])
             key, host = creds
-            resp = shelly_cloud.list_devices_key(host, key)
-            devs = (resp.get("data") or {}).get("devices") or {}
-            now = int(time.time())
+            resp = sc.list_devices_key(host, key)
+            devs = cloud_devices(resp)
             con = db()
             stored = 0
             try:
@@ -338,12 +379,29 @@ def cloud_loop():
                     # name/ip refresh only — never fake freshness on last_seen
                     upsert_device(con, did, ip=ip, name=name, app=app,
                                   gen=gen, touch=False)
+                set_state(con, "cloud_ok",
+                          json.dumps({"devices": len(devs), "stored": stored}), now)
+                con.execute("DELETE FROM collector_state WHERE key='cloud_error'")
                 con.commit()
             finally:
                 con.close()
             log(f"cloud: {len(devs)} devices, {stored} fresh snapshot(s) stored")
+            if failing_since is not None:
+                log(f"cloud: recovered after {now - failing_since}s")
+                failing_since = None
         except Exception as e:
-            log(f"cloud: {e}")
+            if failing_since is None:
+                failing_since = now
+            log(f"cloud: FAILED {now - failing_since}s: {e} — the cloud fallback "
+                f"stores nothing until {CREDS} is renewed (mDNS capture unaffected)")
+            try:
+                con = db()
+                set_state(con, "cloud_error", json.dumps(
+                    {"error": str(e), "since": failing_since}), now)
+                con.commit()
+                con.close()
+            except Exception as db_err:
+                log(f"cloud: cannot record state: {db_err}")
             creds = None               # re-auth next cycle
         time.sleep(CLOUD_POLL_S)
 
