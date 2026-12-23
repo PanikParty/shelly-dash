@@ -51,8 +51,11 @@ Key behaviors:
   within a single wake window. The collector never overwrites history.
 - **Cloud snapshots can't corrupt the series**: a cloud row is stored only
   when its `sys.unixtime` (the moment the *device* took the reading) is
-  newer than the device's latest local row, so ancient cached pushes never
-  leak in.
+  newer than the device's latest local row, and only when it carries at
+  least one real measurement. A fresh timestamp with no sensor readings
+  (non-H&T device, or components absent from the cached status) would
+  otherwise store an all-NULL row and `INSERT OR IGNORE` would silently drop
+  a genuine local mDNS reading from that same minute.
 - **mDNS sighting alone registers the device** — if the poll loses the
   sleep race, the sensor still appears on the dashboard (as stale) instead
   of vanishing.
