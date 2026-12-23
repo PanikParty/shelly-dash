@@ -129,6 +129,39 @@ def cloud_devices(resp):
     return devs
 
 
+def store_cloud_snapshot(con, device_id, st, now):
+    """Store one cloud status snapshot if it is a newer real measurement.
+
+    Returns True when a row was inserted. A cloud device can report a fresh
+    sys.unixtime while carrying no sensor readings (wrong device class, or
+    components absent from the cached status). Such a row is all NULL
+    measurements; because samples are keyed by (device_id, minute), INSERT OR
+    IGNORE would then make a real local mDNS reading from that same minute
+    disappear. Require a climate measurement (temperature or humidity) before
+    storing. RSSI alone is not enough: every Shelly status carries wifi.rssi,
+    so a smart plug would otherwise still occupy the minute bucket.
+    """
+    snap_ts = (st.get("sys") or {}).get("unixtime")
+    if not (isinstance(snap_ts, (int, float))
+            and snap_ts > now - CLOUD_MAX_AGE_S):
+        return False
+    last = con.execute(
+        "SELECT MAX(ts) FROM samples WHERE device_id=?",
+        (device_id,)).fetchone()[0] or 0
+    if snap_ts <= last:
+        return False
+    t_c, rh, bat, rssi, _ = parse_status(st)
+    if t_c is None and rh is None:
+        return False
+    b = int(snap_ts)
+    cur = con.execute(
+        "INSERT OR IGNORE INTO samples"
+        "(device_id, ts, t_c, rh, bat_pct, rssi)"
+        " VALUES(?,?,?,?,?,?)",
+        (device_id, b - (b % 60), t_c, rh, bat, rssi))
+    return bool(cur.rowcount)
+
+
 def jget(url, timeout=HTTP_TIMEOUT):
     with urllib.request.urlopen(url, timeout=timeout) as r:
         return json.loads(r.read().decode())
@@ -357,25 +390,11 @@ def cloud_loop():
                     app = d.get("type")            # model code, e.g. S3SN-0U12A
                     st = (d.get("ss") or {}).get("status") or {}
                     ip = (st.get("wifi") or {}).get("sta_ip")
-                    snap_ts = (st.get("sys") or {}).get("unixtime")
-                    if (isinstance(snap_ts, (int, float))
-                            and snap_ts > now - CLOUD_MAX_AGE_S):
-                        last = con.execute(
-                            "SELECT MAX(ts) FROM samples WHERE device_id=?",
-                            (did,)).fetchone()[0] or 0
-                        if snap_ts > last:
-                            t_c, rh, bat, rssi, _ = parse_status(st)
-                            b = int(snap_ts)
-                            cur = con.execute(
-                                "INSERT OR IGNORE INTO samples"
-                                "(device_id, ts, t_c, rh, bat_pct, rssi)"
-                                " VALUES(?,?,?,?,?,?)",
-                                (did, b - (b % 60), t_c, rh, bat, rssi))
-                            if cur.rowcount:
-                                stored += 1
-                                upsert_device(con, did, ip=ip, name=name,
-                                              app=app, gen=gen, touch=True)
-                                continue
+                    if store_cloud_snapshot(con, did, st, now):
+                        stored += 1
+                        upsert_device(con, did, ip=ip, name=name,
+                                      app=app, gen=gen, touch=True)
+                        continue
                     # name/ip refresh only — never fake freshness on last_seen
                     upsert_device(con, did, ip=ip, name=name, app=app,
                                   gen=gen, touch=False)
