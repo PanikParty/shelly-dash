@@ -8,6 +8,8 @@
   /api/devices/{id}/name POST {"name": ...} — persist a friendly label
   /api/export.csv        ML-ready CSV (pandas.read_csv the URL)
   /api/weather           Open-Meteo model (past+forecast) + local sensor overlay
+  /api/explore           weather dims x observed/forecast/lead-N x sensors, any window
+  /api/explore/catalog   dims, leads, buckets, devices for the Explore tab
   /                      the dashboard UI (web/index.html, no CDN)
 Run: uvicorn server:app --host 0.0.0.0 --port 8088
 """
@@ -15,6 +17,7 @@ Run: uvicorn server:app --host 0.0.0.0 --port 8088
 import csv
 import io
 import json
+import os
 import ssl
 import sqlite3
 import time
@@ -27,8 +30,10 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-DB = "/opt/shelly-dash/data/shelly.db"
-WEB = Path("/opt/shelly-dash/web")
+import explore as ex
+
+DB = os.environ.get("SHELLY_DB", "/opt/shelly-dash/data/shelly.db")
+WEB = Path(os.environ.get("SHELLY_WEB", "/opt/shelly-dash/web"))
 FIELDS = ("t_c", "rh", "bat_pct", "rssi")
 SPARK_WINDOW_S = 6 * 3600
 
@@ -332,6 +337,45 @@ def export_csv(device: str = Query(None),
 @app.get("/")
 def index():
     return FileResponse(WEB / "index.html")
+
+
+@app.get("/api/explore/catalog")
+def explore_catalog():
+    con = db()
+    try:
+        return ex.catalog(con)
+    finally:
+        con.close()
+
+
+@app.get("/api/explore")
+def explore_api(frm: int = Query(..., alias="from"),
+                to: int = Query(...),
+                dims: str = Query("temp,rh"),
+                devices: str = Query(""),
+                leads: str = Query(""),
+                bucket: str = Query("auto")):
+    """Arbitrary-window exploration. dims/devices/leads are comma lists;
+    leads are forecast lead days 1..7; bucket raw|hour|3h|6h|day|auto."""
+    try:
+        lead_list = [int(x) for x in leads.split(",") if x.strip()]
+    except ValueError:
+        return JSONResponse({"error": "leads must be integers"}, status_code=400)
+    con = db()
+    try:
+        return ex.explore(con, frm, to,
+                          [d for d in dims.split(",") if d],
+                          [d for d in devices.split(",") if d],
+                          lead_list, bucket)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    finally:
+        con.close()
+
+
+@app.get("/explore")
+def explore_view():
+    return FileResponse(WEB / "explore.html")
 
 
 @app.get("/map")

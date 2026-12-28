@@ -17,8 +17,10 @@ the database.
 |---|---|
 | `collector.py` | mDNS wake-watch + awake-window polling + cloud snapshot loop → SQLite |
 | `server.py` | FastAPI: overview/samples/stats/CSV API over the store, serves the UI |
+| `explore.py` | Explore tab query logic: Open-Meteo observed / forecast / forecast-as-issued + bucketed sensors + error stats |
 | `requirements.txt` | fastapi, uvicorn, certifi |
 | `web/index.html` | the dashboard — dependency-free canvas, no build step |
+| `web/explore.html` | Explore tab (`/explore`) — any window, any weather dimension, forecasts vs actuals vs sensors |
 | `web/map.html`, `web/heatmap.html`, `web/blueprint.svg` | property blueprint heatmap (`/map`; `heatmap.html` is a static duplicate of `map.html`) |
 | `units/shelly-collector.service` | systemd unit for the collector |
 | `units/shelly-dash.service` | systemd unit for the webapp |
@@ -90,6 +92,32 @@ Key behaviors:
   blueprint link (`/map`).
 - No auth — keep on a trusted LAN or bind to one interface.
 
+## Explore tab (`/explore`)
+
+Explore weather dimensions, forecasts and measured sensor data across any
+window — from a few hours to ~3 years back, up to 16 days ahead.
+
+- **Dimensions**: temperature, humidity, dew point, feels-like, precipitation,
+  cloud cover, wind, gusts, pressure, solar radiation. Temperature, humidity
+  and dew point (derived from T + RH) also overlay the Shelly sensors.
+- **Weather series**, all from Open-Meteo for the property:
+  - *Observed* — the forecast API's analysis hours for the last 60 days,
+    the ERA5 archive for anything older (the archive lags ~5 days).
+  - *Forecast (latest)* — the current run for hours after now.
+  - *Forecast N d ahead* (N = 1..7) — the forecast as it was issued N days
+    before each hour (previous-runs API), so you can see how forecast skill
+    degrades with lead time.
+- **Error stats** per lane: min / mean / max (total for precipitation), and
+  bias / MAE / RMSE of each forecast lead and each sensor vs observed, scored
+  on ≥1 h buckets.
+- **Navigation**: presets, explicit from/to (property-local time), drag
+  across a chart to zoom, double-click or ⊖ to zoom out, ◀ ▶ to pan. Buckets
+  auto-scale (raw → 1 h → 3 h → 6 h → 1 day) or can be forced.
+- °F/mph/in ↔ °C/km/h/mm toggle, CSV download of exactly what is plotted,
+  and the full view state lives in the URL hash so any view is bookmarkable.
+- Upstream responses are cached server-side (15 min for windows touching the
+  last week, 24 h for settled history).
+
 ## Install (Debian/Fedora host)
 
 ```sh
@@ -99,7 +127,7 @@ sudo systemctl enable --now avahi-daemon
 
 # app
 sudo mkdir -p /opt/shelly-dash/data
-sudo cp -r collector.py server.py requirements.txt units web /opt/shelly-dash/
+sudo cp -r collector.py server.py explore.py requirements.txt units web /opt/shelly-dash/
 sudo python3 -m venv /opt/shelly-dash/.venv
 sudo /opt/shelly-dash/.venv/bin/pip install -r /opt/shelly-dash/requirements.txt
 
@@ -136,7 +164,10 @@ curl -s http://localhost:8088/api/overview | python3 -m json.tool | head
 | `/api/devices/{id}/name` | `POST {"name": "…"}` — persist a friendly label |
 | `/api/export.csv?device=&from=&to=` | ML-ready CSV (`pandas.read_csv` the URL) |
 | `/api/weather?device=&past_days=&forecast_days=` | Open-Meteo model past+forecast (temp °F, RH) + measured overlay for one device; server TTL-cached 15 min |
+| `/api/explore?from=&to=&dims=&devices=&leads=&bucket=` | Explore data: per-dimension series (observed, forecast, lead N, sensors) + stats + skill. `dims`/`devices`/`leads` are comma lists; `bucket` = `auto` `raw` `hour` `3h` `6h` `day`; values metric |
+| `/api/explore/catalog` | dimensions, leads, buckets, devices and sample span for the Explore UI |
 | `/` | the dashboard UI (no CDN) |
+| `/explore` | Explore tab |
 | `/map` | property blueprint heatmap |
 
 ## Data
