@@ -430,6 +430,7 @@ def shelly_cloud():
         col[r["key"]] = {"ts": r["ts"], "value": v}
     st["collector"] = col
     st["ready"] = bool(st["configured"] and st["code_valid"])
+    st["now"] = int(time.time())
     return st
 
 

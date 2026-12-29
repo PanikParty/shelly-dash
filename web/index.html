@@ -765,36 +765,72 @@ async function refresh(){
    The button in the header is a link to /api/shelly/oauth/start, which sends
    the browser to my.shelly.cloud to sign in; Shelly returns to
    /api/shelly/oauth/callback, which stores the authorization and the collector
-   refreshes its access token from it. Here we only show whether that
-   authorization is present / expired and what the collector last reported. */
+   refreshes its access token from it. Here we show its health at a glance:
+   colour + glyph on the button, full picture (last poll, devices, new rows,
+   token lifetime, client/host, last error) in the tooltip. */
+function fmtAge(s){
+  s = Math.max(0, Math.round(s));
+  if(s < 90) return s + " s";
+  if(s < 5400) return Math.round(s/60) + " m";
+  if(s < 172800) return (s/3600).toFixed(1) + " h";
+  return Math.round(s/86400) + " d";
+}
+const CLOUD_STALE_S = 300;   // collector polls every 60 s; 5 min = something is wrong
 async function refreshCloud(){
   const b = $("cloudBtn"), a = $("cloudA");
   try{
     const j = await (await fetch("/api/shelly/cloud")).json();
     const col = j.collector || {};
-    const err = col.cloud_error && (!col.cloud_ok || col.cloud_error.ts > col.cloud_ok.ts);
-    const exp = j.token_exp ? new Date(j.token_exp*1000).toLocaleString() : null;
-    let cls = "", txt = "☁ Shelly cloud", tip = "";
+    const now = j.now || Math.floor(Date.now()/1000);
+    const ok = col.cloud_ok, err = col.cloud_error;
+    const okTs = ok ? ok.ts : 0, errTs = err ? err.ts : 0;
+    const okV = (ok && ok.value) || {}, errV = (err && err.value) || {};
+    const lines = [];
+    let cls = "ok", txt = "☁ Shelly cloud ✓";
     if(!j.configured){
       cls = "warn"; txt = "☁ Connect Shelly cloud";
-      tip = "No Shelly cloud authorization stored — click to sign in at my.shelly.cloud. "
-          + "The cloud fallback stores snapshots from battery sensors between mDNS wakes.";
+      lines.push("No Shelly cloud authorization stored.");
+      lines.push("Click to sign in at my.shelly.cloud — password never touches this host.");
+      lines.push("Cloud fallback stores battery-sensor snapshots between mDNS wakes (mDNS works without it).");
     } else if(!j.code_valid){
       cls = "err"; txt = "☁ Reconnect Shelly cloud";
-      tip = "Shelly cloud authorization expired"
-          + (j.code_exp ? " (" + new Date(j.code_exp*1000).toLocaleString() + ")" : "")
-          + " — click to sign in again.";
+      lines.push("Shelly cloud authorization expired"
+        + (j.code_exp ? " (" + new Date(j.code_exp*1000).toLocaleString() + ")" : "")
+        + " — click to sign in again.");
+      if(okTs) lines.push("Last good poll: " + new Date(okTs*1000).toLocaleString()
+        + " (" + fmtAge(now - okTs) + " ago)");
     } else {
-      cls = err ? "warn" : "ok";
-      txt = err ? "☁ Shelly cloud !" : "☁ Shelly cloud ✓";
-      tip = "Cloud connected — access token refreshes automatically"
-          + (exp ? " (current one valid to " + exp + ")" : "")
-          + (err ? " · last error: " + (((col.cloud_error||{}).value||{}).error || "unknown") : "")
-          + " — click to re-authorize.";
+      const age = okTs ? now - okTs : Infinity;
+      if(errTs > okTs){
+        cls = "warn"; txt = "☁ Shelly cloud !";
+        lines.push("Cloud poll FAILING for " + fmtAge(now - errTs) + ": " + (errV.error || "unknown error"));
+        if(okTs) lines.push("Last good poll: " + new Date(okTs*1000).toLocaleString()
+          + " (" + fmtAge(age) + " ago)");
+        lines.push("mDNS capture is unaffected — cloud only adds missed-wake snapshots.");
+      } else if(age > CLOUD_STALE_S){
+        cls = "warn"; txt = "☁ Shelly cloud !";
+        lines.push(okTs ? "No successful cloud poll for " + fmtAge(age) + " (collector polls every 60 s)."
+                        : "No cloud poll has succeeded yet (collector polls every 60 s).");
+        lines.push("Token looks valid — if this persists the collector may be down.");
+      } else {
+        cls = "ok"; txt = "☁ Shelly cloud ✓";
+        lines.push("Healthy — last poll " + fmtAge(age) + " ago: "
+          + (okV.devices != null ? okV.devices : "?") + " devices, "
+          + (okV.stored != null ? okV.stored : 0) + " new snapshot(s)"
+          + (okV.source ? " [" + okV.source + "]" : ""));
+      }
+      const left = j.token_exp ? j.token_exp - now : null;
+      lines.push("Token: " + (j.token_valid && left != null ? "valid " + fmtAge(left) + " (auto-refreshes from the stored code)"
+                                                             : "expired — refreshing on the next poll")
+        + (j.token_exp ? " · exp " + new Date(j.token_exp*1000).toLocaleTimeString() : ""));
+      lines.push("Client " + j.client_id + " @ " + (j.user_api_url || "?")
+        + (j.obtained_at ? " · authorized " + new Date(j.obtained_at*1000).toLocaleString() : ""));
+      lines.push("Click to re-authorize via Shelly login.");
     }
-    b.className = cls; b.textContent = txt; a.title = tip;
+    b.className = cls; b.textContent = txt; a.title = lines.join("\n");
   }catch(e){
     b.className = "err"; b.textContent = "☁ Shelly cloud ?";
+    a.title = "status unavailable: " + e.message;
   }
 }
 function arm(){
