@@ -128,6 +128,13 @@ to the Shelly Cloud Control API with an OAuth access token:
   `/api/shelly/oauth/start`, which redirects to
   `my.shelly.cloud/oauth_login.html?client_id=shelly-diy&redirect_uri=<this host>/api/shelly/oauth/callback`.
   Sign in there — the password never touches this host.
+- The button shows cloud health at a glance: green **☁ Shelly cloud ✓** when the
+  last poll (every 60 s) succeeded, amber **☁ Shelly cloud !** when the last
+  poll failed or no successful poll is more than 5 minutes old, red
+  **☁ Reconnect Shelly cloud** when the authorization expired. The tooltip
+  carries the detail — last poll age, devices seen, new snapshots stored,
+  source mode, token lifetime, client + API host, authorization time, and the
+  last error text when failing.
 - The callback stores the authorization code and a first access token in
   `/root/shelly-temps/.shelly_creds.json` (under `oauth`, merged beside the
   legacy `auth_key`; file stays 0600).
