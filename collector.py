@@ -28,6 +28,11 @@ try:
 except ImportError:                        # README: mDNS capture works without it
     shelly_cloud = None
 
+try:                                       # OAuth token handling lives beside us
+    import shelly_oauth
+except ImportError:
+    shelly_oauth = None
+
 DB = "/opt/shelly-dash/data/shelly.db"
 SERVICE = "_shelly._tcp"
 CREDS = "/root/shelly-temps/.shelly_creds.json"
@@ -351,7 +356,7 @@ def awake_repoll():
 
 
 def cloud_loop():
-    """Once a minute: one device/list call → names + cached status snapshots.
+    """Once a minute: one account call → names + cached status snapshots.
 
     The cloud's per-device status is a cache of the device's last push. Its
     sys.unixtime is the moment the DEVICE took the reading, so storing by
@@ -359,24 +364,46 @@ def cloud_loop():
     row) lets fresh pushes flow in without ever corrupting the series with
     ancient cache. Battery units push on threshold drift or the 2 h floor —
     Duncan's reconfigure.py cron keeps cloud push enabled — while the mDNS
-    watch keeps winning the race for truly live wake-window readings."""
+    watch keeps winning the race for truly live wake-window readings.
+
+    Two auth modes, OAuth preferred:
+      * OAuth (shelly_oauth.py): an access token is refreshed from the stored
+        authorization code, obtained once through the dashboard's
+        "☁ Shelly cloud" button. Uses /device/all_status.
+      * legacy auth_key (Duncan's shelly_cloud.py): used only while no OAuth
+        authorization is stored; that key expires and cannot self-renew.
+    """
     sc = shelly_cloud
-    if sc is None:
-        log("cloud: shelly_cloud not importable from /root/shelly-temps; "
-            "cloud fallback disabled (mDNS capture still active)")
-        return
     creds = None
     failing_since = None
     while True:
         now = int(time.time())
         try:
-            if creds is None:
-                with open(CREDS) as f:
-                    c = json.load(f)
-                creds = sc.auth_with_key(c["auth_key"], c["server_host"])
-            key, host = creds
-            resp = sc.list_devices_key(host, key)
-            devs = cloud_devices(resp)
+            devs = None
+            mode = None
+            try:
+                oauth_ready = bool(shelly_oauth and shelly_oauth.status()["configured"])
+            except Exception as e:
+                oauth_ready = False
+                log(f"cloud: oauth creds unreadable: {e}")
+            if oauth_ready and shelly_oauth is not None:
+                resp = shelly_oauth.api_get("/device/all_status",
+                                            {"show_info": "true", "no_shared": "true"})
+                devs = shelly_oauth.devices_status_map(resp)
+                mode = "oauth"
+            elif sc is not None:
+                if creds is None:
+                    with open(CREDS) as f:
+                        c = json.load(f)
+                    creds = sc.auth_with_key(c["auth_key"], c["server_host"])
+                key, host = creds
+                devs = cloud_devices(sc.list_devices_key(host, key))
+                mode = "auth_key"
+            else:
+                log("cloud: shelly_cloud not importable and no OAuth "
+                    "authorization stored; cloud fallback disabled "
+                    "(mDNS capture still active)")
+                return
             con = db()
             stored = 0
             try:
@@ -399,12 +426,13 @@ def cloud_loop():
                     upsert_device(con, did, ip=ip, name=name, app=app,
                                   gen=gen, touch=False)
                 set_state(con, "cloud_ok",
-                          json.dumps({"devices": len(devs), "stored": stored}), now)
+                          json.dumps({"devices": len(devs), "stored": stored,
+                                      "source": mode}), now)
                 con.execute("DELETE FROM collector_state WHERE key='cloud_error'")
                 con.commit()
             finally:
                 con.close()
-            log(f"cloud: {len(devs)} devices, {stored} fresh snapshot(s) stored")
+            log(f"cloud[{mode}]: {len(devs)} devices, {stored} fresh snapshot(s) stored")
             if failing_since is not None:
                 log(f"cloud: recovered after {now - failing_since}s")
                 failing_since = None
@@ -412,7 +440,8 @@ def cloud_loop():
             if failing_since is None:
                 failing_since = now
             log(f"cloud: FAILED {now - failing_since}s: {e} — the cloud fallback "
-                f"stores nothing until {CREDS} is renewed (mDNS capture unaffected)")
+                f"stores nothing until the Shelly cloud is reconnected from the "
+                f"dashboard (☁ Shelly cloud) (mDNS capture unaffected)")
             try:
                 con = db()
                 set_state(con, "cloud_error", json.dumps(

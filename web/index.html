@@ -40,6 +40,9 @@
   }
   button:hover, .controls select:hover { border-color: var(--accent); }
   button.active { color: var(--yellow); border-color: var(--yellow); }
+  #cloudBtn.ok { color: var(--green); border-color: var(--green); }
+  #cloudBtn.warn { color: var(--yellow); border-color: var(--yellow); }
+  #cloudBtn.err { color: var(--red); border-color: var(--red); }
   #status { color: var(--dim); min-width: 150px; font-size: 11px; }
   #status.live { color: var(--green); }
   #status.down { color: var(--red); }
@@ -212,6 +215,7 @@
   <div class="stat"><span class="k">avg rh</span><span class="v" id="s-havg">—</span></div>
   <div class="controls">
     <button id="pauseBtn" title="Pause / resume live updates">❚❚ Pause</button>
+    <a id="cloudA" href="/api/shelly/oauth/start" title="Shelly cloud fallback status — click to sign in and renew the cloud token"><button type="button" id="cloudBtn">☁ Shelly cloud</button></a>
     <a href="/explore" title="Explore weather, forecasts and sensors over any window" style="text-decoration:none"><button type="button">⌕ Explore</button></a>
     <a href="/map" title="Property blueprint heatmap" style="text-decoration:none"><button type="button">🗺 Blueprint</button></a>
     <label class="ctl">refresh
@@ -757,6 +761,42 @@ async function refresh(){
     st.textContent = "server unreachable";
   }
 }
+/* ================= Shelly cloud token (OAuth shortcut) =================
+   The button in the header is a link to /api/shelly/oauth/start, which sends
+   the browser to my.shelly.cloud to sign in; Shelly returns to
+   /api/shelly/oauth/callback, which stores the authorization and the collector
+   refreshes its access token from it. Here we only show whether that
+   authorization is present / expired and what the collector last reported. */
+async function refreshCloud(){
+  const b = $("cloudBtn"), a = $("cloudA");
+  try{
+    const j = await (await fetch("/api/shelly/cloud")).json();
+    const col = j.collector || {};
+    const err = col.cloud_error && (!col.cloud_ok || col.cloud_error.ts > col.cloud_ok.ts);
+    const exp = j.token_exp ? new Date(j.token_exp*1000).toLocaleString() : null;
+    let cls = "", txt = "☁ Shelly cloud", tip = "";
+    if(!j.configured){
+      cls = "warn"; txt = "☁ Connect Shelly cloud";
+      tip = "No Shelly cloud authorization stored — click to sign in at my.shelly.cloud. "
+          + "The cloud fallback stores snapshots from battery sensors between mDNS wakes.";
+    } else if(!j.code_valid){
+      cls = "err"; txt = "☁ Reconnect Shelly cloud";
+      tip = "Shelly cloud authorization expired"
+          + (j.code_exp ? " (" + new Date(j.code_exp*1000).toLocaleString() + ")" : "")
+          + " — click to sign in again.";
+    } else {
+      cls = err ? "warn" : "ok";
+      txt = err ? "☁ Shelly cloud !" : "☁ Shelly cloud ✓";
+      tip = "Cloud connected — access token refreshes automatically"
+          + (exp ? " (current one valid to " + exp + ")" : "")
+          + (err ? " · last error: " + (((col.cloud_error||{}).value||{}).error || "unknown") : "")
+          + " — click to re-authorize.";
+    }
+    b.className = cls; b.textContent = txt; a.title = tip;
+  }catch(e){
+    b.className = "err"; b.textContent = "☁ Shelly cloud ?";
+  }
+}
 function arm(){
   clearTimeout(state.timer);
   if(!state.paused) state.timer = setTimeout(async()=>{ await refresh(); arm(); }, state.refreshMs);
@@ -1082,6 +1122,7 @@ function syncHeadh(){
 addEventListener("resize", syncHeadh);
 syncHeadh();
 refresh(); arm();
+refreshCloud(); setInterval(refreshCloud, 60000);
 </script>
 </body>
 </html>
