@@ -18,6 +18,7 @@ the database.
 | `collector.py` | mDNS wake-watch + awake-window polling + cloud snapshot loop → SQLite |
 | `server.py` | FastAPI: overview/samples/stats/CSV API over the store, serves the UI |
 | `explore.py` | Explore tab query logic: Open-Meteo observed / forecast / forecast-as-issued + bucketed sensors + error stats |
+| `shelly_oauth.py` | Shelly Cloud OAuth: token exchange, auto-refresh from the stored authorization code, `/device/all_status` mapping |
 | `requirements.txt` | fastapi, uvicorn, certifi |
 | `web/index.html` | the dashboard — dependency-free canvas, no build step |
 | `web/explore.html` | Explore tab (`/explore`) — any window, any weather dimension, forecasts vs actuals vs sensors |
@@ -118,6 +119,31 @@ window — from a few hours to ~3 years back, up to 16 days ahead.
 - Upstream responses are cached server-side (15 min for windows touching the
   last week, 24 h for settled history).
 
+## Shelly Cloud token (OAuth shortcut)
+
+The cloud fallback (snapshots from battery sensors between mDNS wakes) talks
+to the Shelly Cloud Control API with an OAuth access token:
+
+- The dashboard header has a **☁ Shelly cloud** button. It links to
+  `/api/shelly/oauth/start`, which redirects to
+  `my.shelly.cloud/oauth_login.html?client_id=shelly-diy&redirect_uri=<this host>/api/shelly/oauth/callback`.
+  Sign in there — the password never touches this host.
+- The callback stores the authorization code and a first access token in
+  `/root/shelly-temps/.shelly_creds.json` (under `oauth`, merged beside the
+  legacy `auth_key`; file stays 0600).
+- `shelly_oauth.py` re-exchanges that code whenever the short-lived access
+  token is within 90 s of expiry, so the collector keeps working without
+  another login. Only when the code itself expires (the button turns red,
+  **☁ Reconnect Shelly cloud**) is a new sign-in needed.
+- Collector cloud calls use `GET {user_api_url}/device/all_status?show_info=true&no_shared=true`
+  with `Authorization: Bearer …`. The legacy `auth_key` path is still there as
+  a fallback while no OAuth authorization is stored.
+- No redirect back (e.g. blocked by the browser)? The callback page has a
+  paste field: give it the `code=…` value or the whole address-bar URL, and it
+  POSTs to `/api/shelly/oauth/code`.
+
+Docs: <https://shelly-api-docs.shelly.cloud/cloud-control-api/real-time-events>
+
 ## Install (Debian/Fedora host)
 
 ```sh
@@ -127,7 +153,7 @@ sudo systemctl enable --now avahi-daemon
 
 # app
 sudo mkdir -p /opt/shelly-dash/data
-sudo cp -r collector.py server.py explore.py requirements.txt units web /opt/shelly-dash/
+sudo cp -r collector.py server.py explore.py shelly_oauth.py requirements.txt units web /opt/shelly-dash/
 sudo python3 -m venv /opt/shelly-dash/.venv
 sudo /opt/shelly-dash/.venv/bin/pip install -r /opt/shelly-dash/requirements.txt
 
@@ -166,6 +192,11 @@ curl -s http://localhost:8088/api/overview | python3 -m json.tool | head
 | `/api/weather?device=&past_days=&forecast_days=` | Open-Meteo model past+forecast (temp °F, RH) + measured overlay for one device; server TTL-cached 15 min |
 | `/api/explore?from=&to=&dims=&devices=&leads=&bucket=` | Explore data: per-dimension series (observed, forecast, lead N, sensors) + stats + skill. `dims`/`devices`/`leads` are comma lists; `bucket` = `auto` `raw` `hour` `3h` `6h` `day`; values metric |
 | `/api/explore/catalog` | dimensions, leads, buckets, devices and sample span for the Explore UI |
+| `/api/shelly/cloud` | OAuth state (configured? token/code expiry — no secrets) + the collector's last `cloud_ok` / `cloud_error` |
+| `/api/shelly/oauth/start` | 302 to Shelly's OAuth login with `redirect_uri` = this host's callback |
+| `/api/shelly/oauth/callback` | Shelly redirects here with `code`; stores the authorization, shows a result page |
+| `/api/shelly/oauth/code` | `POST {"code": "…"}` (or a full callback URL) — manual fallback for the same exchange |
+| `/api/shelly/cloud/check` | `POST` — fetches `/device/all_status` once and reports device/online counts |
 | `/` | the dashboard UI (no CDN) |
 | `/explore` | Explore tab |
 | `/map` | property blueprint heatmap |

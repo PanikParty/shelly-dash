@@ -18,19 +18,23 @@ import csv
 import io
 import json
 import os
+import secrets
 import ssl
 import sqlite3
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+                               PlainTextResponse, RedirectResponse)
 from fastapi.staticfiles import StaticFiles
 
 import explore as ex
+import shelly_oauth as so
 
 DB = os.environ.get("SHELLY_DB", "/opt/shelly-dash/data/shelly.db")
 WEB = Path(os.environ.get("SHELLY_WEB", "/opt/shelly-dash/web"))
@@ -337,6 +341,160 @@ def export_csv(device: str = Query(None),
 @app.get("/")
 def index():
     return FileResponse(WEB / "index.html")
+
+
+# ---- Shelly Cloud OAuth (browser shortcut for refreshing the cloud token) ----
+# Flow: /api/shelly/oauth/start -> my.shelly.cloud/oauth_login.html -> back to
+# /api/shelly/oauth/callback?code=... which stores the authorization code and a
+# first access token; shelly_oauth.py re-exchanges the code whenever the short
+# lived access token expires, so this login is only needed when the code itself
+# expires. Docs: shelly-api-docs.shelly.cloud/cloud-control-api/real-time-events
+
+OAUTH_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>shellydash — Shelly cloud</title>
+<meta name="color-scheme" content="dark">
+<style>
+ body{{margin:0;background:#0d1117;color:#e6edf3;font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:13px;line-height:1.5}}
+ main{{max-width:640px;margin:8vh auto;padding:22px 26px;background:#161b22;border:1px solid #2b3444;border-radius:10px}}
+ h1{{font-size:16px;margin:0 0 12px}} .ok{{color:#3fb950}} .bad{{color:#f85149}}
+ p{{margin:8px 0}} a{{color:#58a6ff}} code{{color:#8b98a9;font-size:11px}}
+ textarea{{width:100%;height:90px;background:#0c1116;color:#e6edf3;border:1px solid #2b3444;border-radius:6px;padding:8px;font-family:inherit;font-size:12px}}
+ button{{background:#1c2330;color:#e6edf3;border:1px solid #2b3444;border-radius:6px;padding:6px 14px;font-family:inherit;font-size:12px;cursor:pointer}}
+ button:hover{{border-color:#58a6ff}} .dim{{color:#8b98a9}}
+</style></head><body><main>
+<h1>{head}</h1>
+<p class="{cls}">{msg}</p>
+{detail}
+<p><a href="/">← back to shellydash</a></p>
+{form}
+</main>{script}</body></html>"""
+
+OAUTH_FORM = """<details id="manual"><summary class="dim" style="cursor:pointer">No redirect back? paste the code or the address bar URL</summary>
+<p class="dim">You can also sign in at
+<code>my.shelly.cloud/oauth_login.html?client_id=shelly-diy&amp;redirect_uri={cb}</code> and copy the
+<code>code=…</code> value from the address it lands on.</p>
+<textarea id="code" placeholder="code=... or the whole callback URL"></textarea>
+<p><button id="go">Connect</button> <span id="res" class="dim"></span></p>
+</details>
+<script>
+document.getElementById("go").onclick = async () => {{
+  const res = document.getElementById("res");
+  res.textContent = "exchanging…"; res.className = "dim";
+  try {{
+    const r = await fetch("/api/shelly/oauth/code", {{method: "POST",
+      headers: {{"Content-Type": "application/json"}},
+      body: JSON.stringify({{code: document.getElementById("code").value}})}});
+    const j = await r.json();
+    if (j.ok) {{
+      res.className = "ok";
+      res.textContent = "connected — access token valid to " + new Date(j.token_exp * 1000).toLocaleString();
+      setTimeout(() => location.replace("/"), 1600);
+    }} else {{ res.className = "bad"; res.textContent = j.error || ("HTTP " + r.status); }}
+  }} catch (e) {{ res.className = "bad"; res.textContent = e.message; }}
+}};
+</script>"""
+
+OAUTH_DETAIL_JS = """<script>setTimeout(() => location.replace("/"), 1800);</script>"""
+
+
+def _esc(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _oauth_page(ok, msg, detail="", form=False, redirect_home=False, cb=""):
+    html = OAUTH_PAGE.format(
+        head="Shelly cloud " + ("connected" if ok else "connection failed"),
+        cls="ok" if ok else "bad", msg=_esc(msg), detail=detail,
+        form=(OAUTH_FORM.format(cb=_esc(cb)) if form else ""),
+        script=(OAUTH_DETAIL_JS if redirect_home else ""))
+    return HTMLResponse(html, status_code=200 if ok else 400)
+
+
+@app.get("/api/shelly/cloud")
+def shelly_cloud():
+    """OAuth state + what the collector last said about the cloud fallback."""
+    st = so.status()
+    con = db()
+    try:
+        rows = con.execute("SELECT key, value, ts FROM collector_state"
+                           " WHERE key IN ('cloud_ok','cloud_error')").fetchall()
+    finally:
+        con.close()
+    col = {}
+    for r in rows:
+        try:
+            v = json.loads(r["value"]) if r["value"] else None
+        except ValueError:
+            v = r["value"]
+        col[r["key"]] = {"ts": r["ts"], "value": v}
+    st["collector"] = col
+    st["ready"] = bool(st["configured"] and st["code_valid"])
+    return st
+
+
+@app.get("/api/shelly/oauth/start")
+def shelly_oauth_start(request: Request):
+    """Redirect the browser to Shelly's OAuth login for this host's callback."""
+    base = str(request.base_url).rstrip("/")
+    callback = base + "/api/shelly/oauth/callback"
+    q = urllib.parse.urlencode({"client_id": so.CLIENT_ID,
+                                "redirect_uri": callback,
+                                "state": secrets.token_urlsafe(12)})
+    return RedirectResponse(f"{so.LOGIN_URL}?{q}", status_code=302)
+
+
+@app.get("/api/shelly/oauth/callback")
+def shelly_oauth_callback(request: Request, code: str = "", state: str = "",
+                          error: str = "", error_description: str = ""):
+    """Shelly redirects here with ?code=<JWT>. Exchange it and store it."""
+    cb = str(request.base_url).rstrip("/") + "/api/shelly/oauth/callback"
+    if error or not code:
+        return _oauth_page(False, error_description or error or
+                           "Shelly did not return an authorization code.",
+                           form=True, cb=cb)
+    try:
+        auth = so.store_auth_code(code)
+    except Exception as e:
+        return _oauth_page(False, f"token exchange failed: {e}", form=True, cb=cb)
+    exp = auth.get("access_token_exp") or 0
+    when = datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M:%S") if exp else "?"
+    return _oauth_page(True, f"Access token stored — valid until {when}. "
+                             "The collector picks it up within a minute.",
+                       detail='<p class="dim">api host: <code>'
+                              + _esc(auth.get("user_api_url", "")) + "</code></p>",
+                       redirect_home=True)
+
+
+@app.post("/api/shelly/oauth/code")
+async def shelly_oauth_code(request: Request):
+    """Manual fallback: accept a pasted `code=...` value or callback URL."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    raw = str(body.get("code") or body.get("url") or body.get("redirect") or "").strip()
+    if "code=" in raw or raw.startswith("http"):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
+        raw = (q.get("code") or [""])[0] or raw
+    try:
+        so.store_auth_code(raw)
+        return {"ok": True, **so.status()}
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+
+
+@app.post("/api/shelly/cloud/check")
+def shelly_cloud_check():
+    """Fetch /device/all_status once — proves the stored token actually works."""
+    try:
+        resp = so.api_get("/device/all_status",
+                          {"show_info": "true", "no_shared": "true"})
+        devs = so.devices_status_map(resp)
+        return {"ok": True, "devices": len(devs),
+                "online": sum(1 for d in devs.values() if d.get("online"))}
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=502)
 
 
 @app.get("/api/explore/catalog")
